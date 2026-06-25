@@ -1,8 +1,9 @@
+using System.IO;
 using UnityEngine;
 
 namespace DanceOverlay.Tools
 {
-    /// <summary>Dumps live runtime state of the dance pipeline for verification.</summary>
+    /// <summary>Dev probes: runtime state dump + a Main-Camera game-view PNG capture.</summary>
     public static class ProbeRuntime
     {
         public static string Execute()
@@ -25,30 +26,45 @@ namespace DanceOverlay.Tools
             var r = pose.Result;
             sb.Append("POSE ready=").Append(pose.Ready).Append(" valid=").Append(r != null && r.Valid)
               .Append(" conf=").Append(r != null ? r.OverallConfidence.ToString("F2") : "n/a").Append('\n');
-
             sb.Append("ANCHOR tracking=").Append(anchor.Tracking).Append('\n');
             sb.Append("SCORE valid=").Append(scorer.Valid).Append(" score=").Append(scorer.Score.ToString("F2")).Append('\n');
 
             var dc = app.Dancer;
             if (dc != null && dc.Animator != null)
-            {
-                var an = dc.Animator;
-                sb.Append("DANCER hasClip=").Append(dc.HasClip)
-                  .Append(" isHuman=").Append(an.isHuman)
-                  .Append(" avatar=").Append(an.avatar != null)
+                sb.Append("DANCER isHuman=").Append(dc.Animator.isHuman)
                   .Append(" normTime=").Append(dc.NormalizedTime.ToString("F3")).Append('\n');
 
-                // Confirm a few bones project on-screen (viewport 0..1).
-                var camMain = Camera.main;
-                var lh = an.GetBoneTransform(HumanBodyBones.LeftHand);
-                var head = an.GetBoneTransform(HumanBodyBones.Head);
-                if (head != null) sb.Append(" headVP=").Append(((Vector2)(Vector3)camMain.WorldToViewportPoint(head.position)).ToString("F2"));
-                if (lh != null) sb.Append(" leftHandVP=").Append(((Vector2)(Vector3)camMain.WorldToViewportPoint(lh.position)).ToString("F2"));
-                sb.Append('\n');
-            }
-            else sb.Append("DANCER null or no animator\n");
-
+            sb.Append("CAPTURE=").Append(CaptureGameView());
             return sb.ToString();
+        }
+
+        static string CaptureGameView()
+        {
+            var cam = Camera.main;
+            if (cam == null) return "no main camera";
+
+            int w = 1024, h = 576;
+            var rt = new RenderTexture(w, h, 24);
+            var prevTarget = cam.targetTexture;
+            var prevActive = RenderTexture.active;
+            cam.targetTexture = rt;
+            cam.Render();
+            RenderTexture.active = rt;
+            var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            tex.Apply();
+            cam.targetTexture = prevTarget;
+            RenderTexture.active = prevActive;
+
+            byte[] png = tex.EncodeToPNG();
+            Object.Destroy(tex);
+            Object.Destroy(rt);
+
+            string dir = Path.Combine(Application.dataPath, "..", "Temp");
+            Directory.CreateDirectory(dir);
+            string path = Path.GetFullPath(Path.Combine(dir, "gameview.png"));
+            File.WriteAllBytes(path, png);
+            return path;
         }
     }
 }

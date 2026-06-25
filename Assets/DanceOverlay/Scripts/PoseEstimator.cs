@@ -1,32 +1,42 @@
 using Unity.InferenceEngine;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace DanceOverlay
 {
     /// <summary>
-    /// Runs MoveNet SinglePose (Lightning) via Unity Inference Engine (Sentis) on the webcam
-    /// texture and decodes 17 COCO keypoints into a mirrored, normalised <see cref="PoseResult"/>.
-    ///
-    /// Model I/O (MoveNet SinglePose Lightning, tf2onnx export):
-    ///   input  : float NHWC [1, 192, 192, 3], values in [0..255]
-    ///   output : float       [1, 1, 17, 3]   as (y, x, score) normalised to the input image
-    /// TextureConverter produces [0..1], so a x255 scale is prepended into the model at load.
-    /// Set <see cref="_inputSize"/> to 256 for the Thunder variant.
+    /// BlazePose (MediaPipe Pose) two-stage estimator via Unity Inference Engine (Sentis 2.x):
+    ///   1. pose_detection (224x224) -> best body box + 2 alignment keypoints,
+    ///   2. an affine ROI crop (centre/scale/rotation) of the source into 256x256,
+    ///   3. pose_landmarks_detector (256x256) -> 33 keypoints (x,y,z,visibility,presence).
+    /// Keypoints are mapped back to image space and stored as mirrored display-viewport
+    /// coords in <see cref="PoseResult"/>, matching the selfie feed. Public surface
+    /// (Process / Result / Ready / SetFrameSkip) is unchanged from the old MoveNet path.
+    /// Models + anchors come from unity/inference-engine-blaze-pose.
     /// </summary>
     public class PoseEstimator : MonoBehaviour, System.IDisposable
     {
-        [SerializeField] ModelAsset _modelAsset;
+        [SerializeField] ModelAsset _poseDetector;
+        [SerializeField] ModelAsset _poseLandmarker;
         [SerializeField] BackendType _backend = BackendType.GPUCompute;
-        [Tooltip("Square model input resolution (192 = Lightning, 256 = Thunder).")]
-        [SerializeField] int _inputSize = 192;
+        [Tooltip("Detector confidence (post-sigmoid) required to accept a pose.")]
+        [SerializeField] float _scoreThreshold = 0.6f;
         [Tooltip("Run inference every (frameSkip + 1) frames. 0 = every frame.")]
         [Range(0, 4)][SerializeField] int _frameSkip = 0;
+        [Tooltip("Flip detected coords to align with the mirrored selfie display.")]
+        [SerializeField] bool _mirrorX = true;
+        [SerializeField] bool _flipY = true;
 
-        Worker _worker;
-        Tensor<float> _inputTensor;
-        TextureTransform _transform;
+        const int k_NumAnchors = 2254;
+        const int k_DetectorSize = 224;
+        const int k_LandmarkerSize = 256;
+
+        Worker _detector;
+        Worker _landmarker;
+        Tensor<float> _detectorInput;
+        Tensor<float> _landmarkerInput;
+        float[,] _anchors;
         int _frameCounter;
-        float[] _outputBuffer;
 
         public PoseResult Result { get; } = new PoseResult();
         public bool Ready { get; private set; }
@@ -35,75 +45,102 @@ namespace DanceOverlay
 
         void Awake()
         {
-            if (_modelAsset == null)
+            if (_poseDetector == null || _poseLandmarker == null)
             {
-                Debug.LogError("[PoseEstimator] Model asset not assigned.");
+                Debug.LogError("[PoseEstimator] BlazePose model assets not assigned.");
                 return;
             }
 
-            Model baseModel = ModelLoader.Load(_modelAsset);
+            var csv = Resources.Load<TextAsset>("anchors");
+            if (csv == null) { Debug.LogError("[PoseEstimator] Resources/anchors.csv not found."); return; }
+            _anchors = BlazeUtils.LoadAnchors(csv.text, k_NumAnchors);
 
-            // Prepend a x255 scale so we can feed TextureConverter's [0..1] output to a model
-            // that expects [0..255]. This bakes the preprocessing into the compiled model.
+            // Detector: append argmax filtering so we read back only the best box + score + index.
+            var detModel = ModelLoader.Load(_poseDetector);
             var graph = new FunctionalGraph();
-            FunctionalTensor input = graph.AddInput<float>(new TensorShape(1, _inputSize, _inputSize, 3));
-            FunctionalTensor scaled = input * 255f;
-            FunctionalTensor[] outputs = Functional.Forward(baseModel, scaled);
-            Model model = graph.Compile(outputs);
+            var input = graph.AddInput(detModel, 0);
+            var outputs = Functional.Forward(detModel, input);
+            var filtered = BlazeUtils.ArgMaxFiltering(outputs[0], outputs[1]);
+            detModel = graph.Compile(filtered.Item1, filtered.Item2, filtered.Item3);
+            _detector = new Worker(detModel, _backend);
 
-            _worker = new Worker(model, _backend);
-            _inputTensor = new Tensor<float>(new TensorShape(1, _inputSize, _inputSize, 3));
-            _transform = new TextureTransform().SetTensorLayout(TensorLayout.NHWC);
+            var lmModel = ModelLoader.Load(_poseLandmarker);
+            _landmarker = new Worker(lmModel, _backend);
+
+            _detectorInput = new Tensor<float>(new TensorShape(1, k_DetectorSize, k_DetectorSize, 3));
+            _landmarkerInput = new Tensor<float>(new TensorShape(1, k_LandmarkerSize, k_LandmarkerSize, 3));
             Ready = true;
         }
 
-        /// <summary>Run the model on the source texture (respecting frame-skip) and update <see cref="Result"/>.</summary>
         public void Process(Texture source)
         {
             if (!Ready || source == null) return;
             if (_frameSkip > 0 && (_frameCounter++ % (_frameSkip + 1)) != 0) return;
 
-            TextureConverter.ToTensor(source, _inputTensor, _transform);
-            _worker.Schedule(_inputTensor);
+            float w = source.width, h = source.height;
+            float size = Mathf.Max(w, h);
 
-            using Tensor<float> output = (_worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
-            Decode(output);
-        }
+            // Affine: detector tensor space -> image space (letterboxed square, y-flipped).
+            float scale = size / k_DetectorSize;
+            float2x3 M = BlazeUtils.mul(
+                BlazeUtils.TranslationMatrix(0.5f * (new float2(w, h) + new float2(-size, size))),
+                BlazeUtils.ScaleMatrix(new float2(scale, -scale)));
+            BlazeUtils.SampleImageAffine(source, _detectorInput, M);
 
-        void Decode(Tensor<float> output)
-        {
-            _outputBuffer = output.DownloadToArray(); // length 17 * 3, laid out (y, x, score) per joint
-            if (_outputBuffer == null || _outputBuffer.Length < PoseResult.JointCount * 3)
+            _detector.Schedule(_detectorInput);
+            using var idxT = (_detector.PeekOutput(0) as Tensor<int>).ReadbackAndClone();
+            using var scoreT = (_detector.PeekOutput(1) as Tensor<float>).ReadbackAndClone();
+            using var boxT = (_detector.PeekOutput(2) as Tensor<float>).ReadbackAndClone();
+
+            if (scoreT[0] < _scoreThreshold) { Result.Valid = false; return; }
+
+            int idx = idxT[0];
+            float2 anchor = k_DetectorSize * new float2(_anchors[idx, 0], _anchors[idx, 1]);
+
+            // Two alignment keypoints (mid-hip + scale/rotation point) define the ROI.
+            float2 kp1 = BlazeUtils.mul(M, anchor + new float2(boxT[0, 0, 4], boxT[0, 0, 5]));
+            float2 kp2 = BlazeUtils.mul(M, anchor + new float2(boxT[0, 0, 6], boxT[0, 0, 7]));
+            float2 delta = kp2 - kp1;
+            float radius = 1.25f * math.length(delta);
+            float theta = math.atan2(delta.y, delta.x);
+            float2 origin = new float2(0.5f * k_LandmarkerSize, 0.5f * k_LandmarkerSize);
+            float scale2 = radius / (0.5f * k_LandmarkerSize);
+
+            float2x3 M2 = BlazeUtils.mul(BlazeUtils.mul(BlazeUtils.mul(
+                BlazeUtils.TranslationMatrix(kp1),
+                BlazeUtils.ScaleMatrix(new float2(scale2, -scale2))),
+                BlazeUtils.RotationMatrix(0.5f * Mathf.PI - theta)),
+                BlazeUtils.TranslationMatrix(-origin));
+            BlazeUtils.SampleImageAffine(source, _landmarkerInput, M2);
+
+            _landmarker.Schedule(_landmarkerInput);
+            using var lm = (_landmarker.PeekOutput("Identity") as Tensor<float>).ReadbackAndClone();
+
+            for (int i = 0; i < PoseResult.JointCount; i++)
             {
-                Result.Valid = false;
-                return;
-            }
-
-            for (int k = 0; k < PoseResult.JointCount; k++)
-            {
-                float y = _outputBuffer[k * 3 + 0];     // top-origin, 0..1
-                float x = _outputBuffer[k * 3 + 1];     // left-origin, 0..1
-                float score = _outputBuffer[k * 3 + 2];
-
-                // Mirror horizontally (selfie display) and flip Y into bottom-origin viewport space.
-                Result.Landmarks[k].Viewport = new Vector2(1f - x, 1f - y);
-                Result.Landmarks[k].Confidence = score;
+                float2 p = BlazeUtils.mul(M2, new float2(lm[5 * i + 0], lm[5 * i + 1])); // image px
+                float vx = p.x / w;
+                float vy = p.y / h;
+                Result.Landmarks[i].Viewport = new Vector2(_mirrorX ? 1f - vx : vx, _flipY ? 1f - vy : vy);
+                Result.Landmarks[i].Confidence = Sigmoid(lm[5 * i + 3]); // visibility logit
             }
 
             Result.OverallConfidence = 0.25f * (
-                Result[Joint.LeftShoulder].Confidence +
-                Result[Joint.RightShoulder].Confidence +
-                Result[Joint.LeftHip].Confidence +
-                Result[Joint.RightHip].Confidence);
+                Result[Joint.LeftShoulder].Confidence + Result[Joint.RightShoulder].Confidence +
+                Result[Joint.LeftHip].Confidence + Result[Joint.RightHip].Confidence);
             Result.Valid = true;
         }
 
+        static float Sigmoid(float x) => 1f / (1f + Mathf.Exp(-x));
+
         public void Dispose()
         {
-            _worker?.Dispose();
-            _worker = null;
-            _inputTensor?.Dispose();
-            _inputTensor = null;
+            _detector?.Dispose();
+            _landmarker?.Dispose();
+            _detectorInput?.Dispose();
+            _landmarkerInput?.Dispose();
+            _detector = null;
+            _landmarker = null;
             Ready = false;
         }
 

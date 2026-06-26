@@ -27,6 +27,14 @@ namespace DanceOverlay
         [SerializeField] bool _mirrorX = true;
         [SerializeField] bool _flipY = true;
 
+        [Header("Smoothing (One-Euro)")]
+        [Tooltip("Smooth landmark positions to reduce jitter/flicker.")]
+        [SerializeField] bool _smooth = true;
+        [Tooltip("Lower = smoother but more lag when still.")]
+        [SerializeField] float _minCutoff = 1.2f;
+        [Tooltip("Higher = more responsive during fast motion.")]
+        [SerializeField] float _beta = 0.5f;
+
         const int k_NumAnchors = 2254;
         const int k_DetectorSize = 224;
         const int k_LandmarkerSize = 256;
@@ -37,6 +45,7 @@ namespace DanceOverlay
         Tensor<float> _landmarkerInput;
         float[,] _anchors;
         int _frameCounter;
+        OneEuro2[] _filters;
 
         public PoseResult Result { get; } = new PoseResult();
         public bool Ready { get; private set; }
@@ -69,6 +78,10 @@ namespace DanceOverlay
 
             _detectorInput = new Tensor<float>(new TensorShape(1, k_DetectorSize, k_DetectorSize, 3));
             _landmarkerInput = new Tensor<float>(new TensorShape(1, k_LandmarkerSize, k_LandmarkerSize, 3));
+
+            _filters = new OneEuro2[PoseResult.JointCount];
+            for (int i = 0; i < _filters.Length; i++) _filters[i] = new OneEuro2();
+
             Ready = true;
         }
 
@@ -116,13 +129,21 @@ namespace DanceOverlay
             _landmarker.Schedule(_landmarkerInput);
             using var lm = (_landmarker.PeekOutput("Identity") as Tensor<float>).ReadbackAndClone();
 
+            float now = Time.time;
             for (int i = 0; i < PoseResult.JointCount; i++)
             {
                 float2 p = BlazeUtils.mul(M2, new float2(lm[5 * i + 0], lm[5 * i + 1])); // image px
                 float vx = p.x / w;
                 float vy = p.y / h;
-                Result.Landmarks[i].Viewport = new Vector2(_mirrorX ? 1f - vx : vx, _flipY ? 1f - vy : vy);
-                Result.Landmarks[i].Confidence = Sigmoid(lm[5 * i + 3]); // visibility logit
+                var v = new Vector2(_mirrorX ? 1f - vx : vx, _flipY ? 1f - vy : vy);
+                float conf = Sigmoid(lm[5 * i + 3]); // visibility logit
+
+                // Only feed confident samples to the filter so a dropped joint doesn't yank it.
+                if (_smooth && conf >= 0.2f) v = _filters[i].Filter(v, now, _minCutoff, _beta);
+                else if (_smooth) _filters[i].Reset();
+
+                Result.Landmarks[i].Viewport = v;
+                Result.Landmarks[i].Confidence = conf;
             }
 
             Result.OverallConfidence = 0.25f * (
@@ -132,6 +153,40 @@ namespace DanceOverlay
         }
 
         static float Sigmoid(float x) => 1f / (1f + Mathf.Exp(-x));
+
+        /// <summary>One-Euro filter on a 2D point: low jitter when still, low lag when moving fast.</summary>
+        class OneEuro2
+        {
+            const float DCutoff = 1f;
+            bool _init;
+            float _tPrev;
+            Vector2 _xPrev, _dxPrev;
+
+            public void Reset() => _init = false;
+
+            public Vector2 Filter(Vector2 x, float t, float minCutoff, float beta)
+            {
+                if (!_init)
+                {
+                    _init = true; _xPrev = x; _dxPrev = Vector2.zero; _tPrev = t;
+                    return x;
+                }
+                float dt = Mathf.Max(t - _tPrev, 1e-4f);
+                _tPrev = t;
+
+                Vector2 dx = (x - _xPrev) / dt;
+                _dxPrev = Vector2.LerpUnclamped(_dxPrev, dx, Alpha(DCutoff, dt));
+                float cutoff = minCutoff + beta * _dxPrev.magnitude;
+                _xPrev = Vector2.LerpUnclamped(_xPrev, x, Alpha(cutoff, dt));
+                return _xPrev;
+            }
+
+            static float Alpha(float cutoff, float dt)
+            {
+                float r = 2f * Mathf.PI * cutoff * dt;
+                return r / (r + 1f);
+            }
+        }
 
         public void Dispose()
         {

@@ -17,6 +17,8 @@ namespace DanceOverlay
         [Tooltip("Distance from the camera to the plane the skeleton is drawn on (match the dancer).")]
         [SerializeField] float _planeDistance = 4f;
         [SerializeField] float _minConfidence = 0.3f;
+        [Tooltip("Hysteresis: a shown joint only hides once confidence drops below minConfidence*this. Stops blinking.")]
+        [SerializeField, Range(0.1f, 1f)] float _hideFactor = 0.6f;
         [SerializeField] float _jointRadius = 0.07f;
         [SerializeField] float _limbRadius = 0.05f;
         [SerializeField] Color _color = new Color(0.1f, 0.85f, 1f);
@@ -87,7 +89,7 @@ namespace DanceOverlay
 
             for (int i = 0; i < _joints.Length; i++)
             {
-                if (r.Landmarks[i].Confidence >= _minConfidence)
+                if (Show(_joints[i], r.Landmarks[i].Confidence))
                 {
                     _joints[i].position = ToWorld(r.Landmarks[i].Viewport);
                     _joints[i].localScale = Vector3.one * (_jointRadius * 2f);
@@ -99,13 +101,21 @@ namespace DanceOverlay
             for (int i = 0; i < _bones.Length; i++)
             {
                 int a = Connections[i, 0], b = Connections[i, 1];
-                if (r.Landmarks[a].Confidence >= _minConfidence && r.Landmarks[b].Confidence >= _minConfidence)
+                float conf = Mathf.Min(r.Landmarks[a].Confidence, r.Landmarks[b].Confidence);
+                if (Show(_bones[i], conf))
                 {
                     PlaceCapsule(_bones[i], ToWorld(r.Landmarks[a].Viewport), ToWorld(r.Landmarks[b].Viewport));
                     SetActive(_bones[i], true);
                 }
                 else SetActive(_bones[i], false);
             }
+        }
+
+        // Hysteresis: hide threshold is lower than show threshold so markers stop blinking.
+        bool Show(Transform t, float conf)
+        {
+            float threshold = t.gameObject.activeSelf ? _minConfidence * _hideFactor : _minConfidence;
+            return conf >= threshold;
         }
 
         void PlaceCapsule(Transform t, Vector3 a, Vector3 b)

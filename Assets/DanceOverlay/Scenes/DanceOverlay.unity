@@ -2892,7 +2892,7 @@ MonoBehaviour:
   _scoreThreshold: 0.6
   _frameSkip: 0
   _mirrorX: 1
-  _flipY: 1
+  _flipY: 0
 --- !u!114 &799074878
 MonoBehaviour:
   m_ObjectHideFlags: 0
